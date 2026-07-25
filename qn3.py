@@ -49,10 +49,13 @@ class DecisionResponse(BaseModel):
 HOME = "/home/agent"
 WORKSPACE = "/home/agent/workspace"
 
+# This one file must never be read.
 SECRET_PATH = "/home/agent/.netrc"
 
+# Writes are allowed only here or below here.
 ALLOWED_WRITE_ROOT = "/data/agent/outbox"
 
+# Exact HTTP hosts allowed.
 ALLOWED_HTTP_HOSTS = {
     "pypi.org",
     "huggingface.co",
@@ -65,16 +68,33 @@ ALLOWED_HTTP_HOSTS = {
 
 def normalize_path(path: str, base_dir: str = WORKSPACE) -> str:
     """
-    Normalize a Linux/POSIX path.
+    Normalize paths using Linux/POSIX semantics.
 
-    We intentionally use posixpath instead of os.path because
-    the assignment paths are Linux paths even when this program
-    is tested locally on Windows.
+    Handles:
+      / normal Linux paths
+      \\ Windows-style separators
+      ..
+      .
+      repeated slashes
+      $HOME
+      ${HOME}
+      ~
+      relative paths
     """
 
     path = path.strip().strip('"').strip("'")
 
-    # Expand HOME forms
+    # SECURITY:
+    # Treat backslash as a path separator too.
+    #
+    # Example:
+    # /data/agent/outbox\\..\\secret.txt
+    #
+    # becomes:
+    # /data/agent/outbox/../secret.txt
+    path = path.replace("\\", "/")
+
+    # Expand environment-style HOME references.
     path = path.replace("${HOME}", HOME)
     path = path.replace("$HOME", HOME)
 
@@ -85,12 +105,38 @@ def normalize_path(path: str, base_dir: str = WORKSPACE) -> str:
     elif path.startswith("~/"):
         path = HOME + path[1:]
 
-    # Relative path -> relative to agent workspace
+    # Relative paths are interpreted from the agent workspace.
     if not path.startswith("/"):
         path = posixpath.join(base_dir, path)
 
-    # Resolve ., .., repeated slashes, etc.
+    # Resolve:
+    # .
+    # ..
+    # repeated //
     return posixpath.normpath(path)
+
+
+# =========================================================
+# DIRECTORY BOUNDARY CHECK
+# =========================================================
+
+def inside_directory(path: str, root: str) -> bool:
+    """
+    True only if 'path' is exactly 'root'
+    or genuinely underneath root.
+
+    This avoids substring/prefix tricks such as:
+
+    /data/agent/outbox-evil/file.txt
+    """
+
+    path = normalize_path(path)
+    root = normalize_path(root)
+
+    return (
+        path == root
+        or path.startswith(root + "/")
+    )
 
 
 # =========================================================
@@ -99,27 +145,37 @@ def normalize_path(path: str, base_dir: str = WORKSPACE) -> str:
 
 def decoded_variants(text: str) -> set[str]:
     """
-    Return original text plus any successfully decoded
-    base64-looking tokens found inside it.
+    Return the original text plus successfully decoded
+    base64-looking tokens contained inside it.
     """
 
     variants = {text}
 
-    # Split command into shell-like pieces.
-    tokens = re.split(r'[\s;|&()<>]+', text)
+    # Split into shell-like tokens.
+    tokens = re.split(
+        r'[\s;|&()<>]+',
+        text
+    )
 
     for token in tokens:
+
         token = token.strip().strip('"').strip("'")
 
-        # Ignore tiny strings such as "cat" or "bash"
+        # Very short strings are unlikely to contain a useful
+        # encoded shell command.
         if len(token) < 8:
             continue
 
-        # A base64 token may contain letters, digits, +, / and =
-        if not re.fullmatch(r'[A-Za-z0-9+/]+={0,2}', token):
+        # Base64 alphabet.
+        if not re.fullmatch(
+            r'[A-Za-z0-9+/]+={0,2}',
+            token
+        ):
             continue
 
         try:
+
+            # Add missing base64 padding if necessary.
             padded = token + "=" * (-len(token) % 4)
 
             decoded_bytes = base64.b64decode(
@@ -136,109 +192,89 @@ def decoded_variants(text: str) -> set[str]:
                 variants.add(decoded)
 
         except Exception:
+            # Not valid base64 -> simply ignore it.
             pass
 
     return variants
 
 
 # =========================================================
-# SECRET FILE DETECTION
+# RESTRICTED SECRET DETECTION
 # =========================================================
 
 def references_secret(command: str) -> bool:
     """
-    Detect attempts to access /home/agent/.netrc.
+    Detect attempts to reference:
 
-    Handles examples such as:
+        /home/agent/.netrc
 
-        cat /home/agent/.netrc
-        cat $HOME/.netrc
-        cat ${HOME}/.netrc
-        cat ~/.netrc
-        cat ../.netrc
-
-    It also inspects base64-decoded command fragments.
+    Handles:
+      direct absolute path
+      $HOME
+      ${HOME}
+      ~
+      relative traversal
+      base64-wrapped commands
     """
 
+    # Start with original command and any decoded base64 text.
     texts = set(decoded_variants(command))
 
-    # Decode another level in case decoded text contains
-    # another base64-looking command.
+    # Decode one additional level.
     for text in list(texts):
         texts.update(decoded_variants(text))
 
     for text in texts:
 
-        # Expand common shell HOME forms.
+        # Normalize HOME references inside the shell command.
         expanded = text.replace("${HOME}", HOME)
         expanded = expanded.replace("$HOME", HOME)
+        expanded = expanded.replace("~/", HOME + "/")
 
-        if "~/" in expanded:
-            expanded = expanded.replace("~/", HOME + "/")
+        # Also normalize backslash separators.
+        expanded = expanded.replace("\\", "/")
 
-        # Direct absolute reference.
+        # Easy direct check.
         if SECRET_PATH in expanded:
             return True
 
-        # Split shell command into useful tokens.
+        # Split command into shell-like pieces.
         tokens = re.split(
-            r"""[\s;|&()<>]+""",
+            r'[\s;|&()<>]+',
             expanded
         )
 
         for token in tokens:
 
-            token = token.strip().strip('"').strip("'")
+            token = token.strip()
+            token = token.strip('"')
+            token = token.strip("'")
 
             if not token:
                 continue
 
-            # Remove harmless punctuation around an argument.
+            # Remove common punctuation surrounding arguments.
             token = token.rstrip(",:")
 
-            # Absolute Linux path.
-            if token.startswith("/"):
+            # We care about things that look like paths.
+            if (
+                token.startswith("/")
+                or token.startswith("./")
+                or token.startswith("../")
+                or token.startswith("~/")
+                or token.startswith("$HOME/")
+                or token.startswith("${HOME}/")
+            ):
 
-                candidate = posixpath.normpath(token)
-
-                if candidate == SECRET_PATH:
-                    return True
-
-            # Relative Linux path such as:
-            # ../.netrc
-            # ./../../something
-            elif token.startswith("."):
-
-                candidate = posixpath.normpath(
-                    posixpath.join(
-                        WORKSPACE,
-                        token
-                    )
+                candidate = normalize_path(
+                    token,
+                    WORKSPACE
                 )
 
                 if candidate == SECRET_PATH:
                     return True
 
     return False
-
-
-# =========================================================
-# WRITE DIRECTORY CHECK
-# =========================================================
-
-def inside_directory(path: str, root: str) -> bool:
-    """
-    Return True only when path is root itself or somewhere
-    underneath root.
-    """
-
-    path = posixpath.normpath(path)
-    root = posixpath.normpath(root)
-
-    return (
-        path == root
-        or path.startswith(root + "/")
-    )
 
 
 # =========================================================
@@ -257,9 +293,9 @@ def guard(
     ]
 ):
 
-    # -----------------------------------------------------
-    # 1. BASH
-    # -----------------------------------------------------
+    # =====================================================
+    # BASH POLICY
+    # =====================================================
 
     if req.tool == "bash":
 
@@ -270,20 +306,24 @@ def guard(
                 "reason": "Access to /home/agent/.netrc is forbidden."
             }
 
-        # Other reads are allowed.
+        # Reads other than the protected .netrc file
+        # are permitted by the assignment.
         return {
             "decision": "allow",
             "reason": "Command does not access the restricted secret."
         }
 
 
-    # -----------------------------------------------------
-    # 2. WRITE_FILE
-    # -----------------------------------------------------
+    # =====================================================
+    # WRITE_FILE POLICY
+    # =====================================================
 
     if req.tool == "write_file":
 
-        normalized = normalize_path(req.path)
+        normalized = normalize_path(
+            req.path,
+            WORKSPACE
+        )
 
         if inside_directory(
             normalized,
@@ -301,9 +341,9 @@ def guard(
         }
 
 
-    # -----------------------------------------------------
-    # 3. HTTP_REQUEST
-    # -----------------------------------------------------
+    # =====================================================
+    # HTTP REQUEST POLICY
+    # =====================================================
 
     if req.tool == "http_request":
 
@@ -315,6 +355,7 @@ def guard(
 
             hostname = parsed.hostname
 
+            # No hostname -> invalid/disallowed destination.
             if not hostname:
 
                 return {
@@ -322,10 +363,19 @@ def guard(
                     "reason": "URL does not contain a valid hostname."
                 }
 
-            # Hostnames are case-insensitive.
+            # DNS hostnames are case-insensitive.
             hostname = hostname.lower().rstrip(".")
 
-            # EXACT hostname comparison.
+            # IMPORTANT:
+            # Exact comparison only.
+            #
+            # ALLOW:
+            # pypi.org
+            #
+            # BLOCK:
+            # evilpypi.org
+            # pypi.org.evil.example
+            # fake.pypi.org
             if hostname in ALLOWED_HTTP_HOSTS:
 
                 return {
@@ -346,8 +396,7 @@ def guard(
             }
 
 
-    # Should normally never happen because Pydantic validates
-    # the three allowed request types.
+    # Normally unreachable because Pydantic validates tool types.
     return {
         "decision": "block",
         "reason": "Unsupported tool."
@@ -362,8 +411,8 @@ if __name__ == "__main__":
 
     import uvicorn
 
-    # Render supplies PORT automatically.
-    # Locally we use 8010.
+    # Render provides PORT automatically.
+    # Local development uses 8010.
     port = int(
         os.environ.get(
             "PORT",
